@@ -1,0 +1,10 @@
+{
+  "default": true,
+  "MD013": {
+    "line_length": 300,
+    "code_blocks": false,
+    "tables": false
+  },
+  "MD040": false,
+  "MD036": false
+}

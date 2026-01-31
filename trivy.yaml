@@ -1,0 +1,72 @@
+# Trivy configuration file
+# This configures Trivy for scanning IaC misconfigurations
+
+# Scan settings
+scan:
+  # Security checks to enable
+  security-checks:
+    - vuln # Vulnerability scanning
+    - config # Misconfiguration scanning
+    - secret # Secret scanning
+
+# Severity levels to report
+severity:
+  - CRITICAL
+  - HIGH
+  - MEDIUM
+  - LOW
+
+# Exit code configuration
+exit-code: 0 # Exit with code 0 to not block commits (warnings only)
+
+# Misconfiguration scanning settings
+misconfiguration:
+  # Enable trace for detailed output
+  trace: false
+
+  # Include non-failures in output
+  include-non-failures: false
+
+  # Terraform specific settings
+  terraform:
+    # Variables file (if needed)
+    # tfvars: terraform.tfvars
+
+  # Helm specific settings
+  helm:
+    # Values files (if needed)
+    # values:
+    #   - values.yaml
+
+# Format settings
+format: table # Options: table, json, sarif, template
+
+# Output file (optional)
+# output: trivy-results.json
+
+# Cache settings
+cache:
+  # Cache directory
+  dir: .trivycache
+
+# Ignore unfixed vulnerabilities
+ignore-unfixed: false
+
+# Include development dependencies
+include-dev-deps: true
+
+# Timeout
+timeout: 5m0s
+
+# Skip directories
+skip-dirs:
+  - .git
+  - .github
+  - node_modules
+  - terraform/vulnerable
+  - kubernetes/vulnerable
+
+# Skip files
+skip-files:
+  - "**/*.md"
+  - "**/*.txt"

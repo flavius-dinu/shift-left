@@ -1,0 +1,329 @@
+name: Shift-Left Security Scanning
+
+on:
+  pull_request:
+    branches:
+      - main
+      - develop
+  push:
+    branches:
+      - main
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+jobs:
+  terraform-security:
+    name: Terraform Security Scanning
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.6.0
+
+      - name: Terraform Format Check
+        id: fmt
+        run: terraform fmt -check -recursive terraform/
+        continue-on-error: true
+
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: v0.50.0
+
+      - name: Initialize TFLint
+        run: tflint --init
+        continue-on-error: true
+
+      - name: Run TFLint
+        id: tflint
+        run: |
+          tflint --config .tflint.hcl --format compact terraform/vulnerable/ > tflint-results.txt 2>&1 || true
+          cat tflint-results.txt
+        continue-on-error: true
+
+      - name: Terraform Init (Vulnerable)
+        run: |
+          cd terraform/vulnerable
+          terraform init
+        continue-on-error: true
+
+      - name: Terraform Validate
+        id: validate
+        run: |
+          cd terraform/vulnerable
+          terraform validate -no-color
+        continue-on-error: true
+
+      - name: Terraform Plan (for OPA)
+        id: plan
+        run: |
+          cd terraform/vulnerable
+          terraform plan -out=tfplan.binary
+          terraform show -json tfplan.binary > tfplan.json
+        continue-on-error: true
+
+      - name: Setup OPA
+        run: |
+          curl -L -o opa https://openpolicyagent.org/downloads/latest/opa_linux_amd64
+          chmod +x opa
+          sudo mv opa /usr/local/bin/
+
+      - name: Run OPA Policy Check (Terraform)
+        id: opa-terraform
+        run: |
+          cd terraform/vulnerable
+          opa eval -i tfplan.json -d ../../policies/terraform/opa/ "data.terraform.ec2_security.deny" --format pretty > opa-tf-results.txt 2>&1 || true
+          opa eval -i tfplan.json -d ../../policies/terraform/opa/ "data.terraform.ec2_security.warn" --format pretty > opa-tf-warnings.txt 2>&1 || true
+          echo "=== OPA Deny Results ==="
+          cat opa-tf-results.txt
+          echo "=== OPA Warning Results ==="
+          cat opa-tf-warnings.txt
+        continue-on-error: true
+
+      - name: Run Trivy on Terraform
+        id: trivy-terraform
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'config'
+          scan-ref: 'terraform/vulnerable/'
+          format: 'table'
+          exit-code: '0'
+          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
+          output: 'trivy-terraform-results.txt'
+
+      - name: Upload Terraform Scan Results
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-scan-results
+          path: |
+            tflint-results.txt
+            terraform/vulnerable/opa-tf-results.txt
+            terraform/vulnerable/opa-tf-warnings.txt
+            trivy-terraform-results.txt
+
+  kubernetes-security:
+    name: Kubernetes Security Scanning
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Kubeconform
+        run: |
+          wget https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz
+          tar xf kubeconform-linux-amd64.tar.gz
+          sudo mv kubeconform /usr/local/bin/
+
+      - name: Run Kubeconform
+        id: kubeconform
+        run: |
+          kubeconform -summary -output text kubernetes/vulnerable/nginx-deployment.yaml > kubeconform-results.txt 2>&1 || true
+          cat kubeconform-results.txt
+        continue-on-error: true
+
+      - name: Setup OPA
+        run: |
+          curl -L -o opa https://openpolicyagent.org/downloads/latest/opa_linux_amd64
+          chmod +x opa
+          sudo mv opa /usr/local/bin/
+
+      - name: Run OPA Policy Check (Kubernetes)
+        id: opa-kubernetes
+        run: |
+          opa eval -i kubernetes/vulnerable/nginx-deployment.yaml -d policies/kubernetes/opa/ "data.kubernetes.nginx_security.deny" --format pretty > opa-k8s-deny.txt 2>&1 || true
+          opa eval -i kubernetes/vulnerable/nginx-deployment.yaml -d policies/kubernetes/opa/ "data.kubernetes.nginx_security.warn" --format pretty > opa-k8s-warn.txt 2>&1 || true
+          echo "=== OPA Deny Results ==="
+          cat opa-k8s-deny.txt
+          echo "=== OPA Warning Results ==="
+          cat opa-k8s-warn.txt
+        continue-on-error: true
+
+      - name: Run Trivy on Kubernetes
+        id: trivy-kubernetes
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'config'
+          scan-ref: 'kubernetes/vulnerable/'
+          format: 'table'
+          exit-code: '0'
+          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
+          output: 'trivy-kubernetes-results.txt'
+
+      - name: Upload Kubernetes Scan Results
+        uses: actions/upload-artifact@v4
+        with:
+          name: kubernetes-scan-results
+          path: |
+            kubeconform-results.txt
+            opa-k8s-deny.txt
+            opa-k8s-warn.txt
+            trivy-kubernetes-results.txt
+
+  comment-pr:
+    name: Comment PR with Results
+    runs-on: ubuntu-latest
+    needs: [terraform-security, kubernetes-security]
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download Terraform Results
+        uses: actions/download-artifact@v4
+        with:
+          name: terraform-scan-results
+          path: terraform-results
+
+      - name: Download Kubernetes Results
+        uses: actions/download-artifact@v4
+        with:
+          name: kubernetes-scan-results
+          path: kubernetes-results
+
+      - name: Create PR Comment
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+
+            // Read all result files
+            const tflint = fs.existsSync('terraform-results/tflint-results.txt')
+              ? fs.readFileSync('terraform-results/tflint-results.txt', 'utf8')
+              : 'No results';
+
+            const opaTfDeny = fs.existsSync('terraform-results/opa-tf-results.txt')
+              ? fs.readFileSync('terraform-results/opa-tf-results.txt', 'utf8')
+              : 'No violations found';
+
+            const opaTfWarn = fs.existsSync('terraform-results/opa-tf-warnings.txt')
+              ? fs.readFileSync('terraform-results/opa-tf-warnings.txt', 'utf8')
+              : 'No warnings';
+
+            const trivyTf = fs.existsSync('terraform-results/trivy-terraform-results.txt')
+              ? fs.readFileSync('terraform-results/trivy-terraform-results.txt', 'utf8')
+              : 'No results';
+
+            const kubeconform = fs.existsSync('kubernetes-results/kubeconform-results.txt')
+              ? fs.readFileSync('kubernetes-results/kubeconform-results.txt', 'utf8')
+              : 'No results';
+
+            const opaK8sDeny = fs.existsSync('kubernetes-results/opa-k8s-deny.txt')
+              ? fs.readFileSync('kubernetes-results/opa-k8s-deny.txt', 'utf8')
+              : 'No violations found';
+
+            const opaK8sWarn = fs.existsSync('kubernetes-results/opa-k8s-warn.txt')
+              ? fs.readFileSync('kubernetes-results/opa-k8s-warn.txt', 'utf8')
+              : 'No warnings';
+
+            const trivyK8s = fs.existsSync('kubernetes-results/trivy-kubernetes-results.txt')
+              ? fs.readFileSync('kubernetes-results/trivy-kubernetes-results.txt', 'utf8')
+              : 'No results';
+
+            // Create comment body
+            const commentBody = `## 🔒 Shift-Left Security Scan Results
+
+            This PR has been automatically scanned for security issues and misconfigurations.
+
+            ### 📋 Terraform Security Scan
+
+            <details>
+            <summary><b>TFLint Results</b></summary>
+
+            \`\`\`
+            ${tflint.substring(0, 4000)}
+            \`\`\`
+            </details>
+
+            <details>
+            <summary><b>OPA Policy Violations (Deny)</b></summary>
+
+            \`\`\`
+            ${opaTfDeny.substring(0, 4000)}
+            \`\`\`
+            </details>
+
+            <details>
+            <summary><b>OPA Policy Warnings</b></summary>
+
+            \`\`\`
+            ${opaTfWarn.substring(0, 4000)}
+            \`\`\`
+            </details>
+
+            <details>
+            <summary><b>Trivy IaC Scan</b></summary>
+
+            \`\`\`
+            ${trivyTf.substring(0, 4000)}
+            \`\`\`
+            </details>
+
+            ---
+
+            ### ☸️ Kubernetes Security Scan
+
+            <details>
+            <summary><b>Kubeconform Validation</b></summary>
+
+            \`\`\`
+            ${kubeconform.substring(0, 4000)}
+            \`\`\`
+            </details>
+
+            <details>
+            <summary><b>OPA Policy Violations (Deny)</b></summary>
+
+            \`\`\`
+            ${opaK8sDeny.substring(0, 4000)}
+            \`\`\`
+            </details>
+
+            <details>
+            <summary><b>OPA Policy Warnings</b></summary>
+
+            \`\`\`
+            ${opaK8sWarn.substring(0, 4000)}
+            \`\`\`
+            </details>
+
+            <details>
+            <summary><b>Trivy K8s Scan</b></summary>
+
+            \`\`\`
+            ${trivyK8s.substring(0, 4000)}
+            \`\`\`
+            </details>
+
+            ---
+
+            **🎯 Shift-Left Principle**: Catch security issues early in the development cycle!
+            `;
+
+            // Post comment
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: commentBody
+            });
+
+  security-summary:
+    name: Security Summary
+    runs-on: ubuntu-latest
+    needs: [terraform-security, kubernetes-security]
+    steps:
+      - name: Security Scan Complete
+        run: |
+          echo "✅ Security scanning completed"
+          echo "📊 Check the job logs and PR comments for detailed results"
+          echo "🔒 Remember: Shift-left security helps catch issues early!"

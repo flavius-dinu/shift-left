@@ -1,0 +1,3 @@
+# Ignore intentionally vulnerable examples
+terraform/vulnerable/main.tf:generic-api-key:82
+kubernetes/vulnerable/nginx-deployment.yaml:generic-api-key:18
